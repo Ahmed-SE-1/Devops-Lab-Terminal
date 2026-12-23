@@ -1,0 +1,141 @@
+---
+- name: Install and configure Prometheus and node_exporter
+  hosts: monitoring
+  become: true
+
+  vars:
+    prometheus_version: "3.17.0"
+    node_exporter_version: "1.13.1"
+    arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_facts['architecture']] }}"
+    packages:
+      - name: prometheus
+        version: "{{ prometheus_version }}"
+        binaries: [prometheus, promtool]
+      - name: node_exporter
+        version: "{{ node_exporter_version }}"
+        binaries: [node_exporter]
+
+  tasks:
+    - name: Create service users
+      ansible.builtin.user:
+        name: "{{ item.name }}"
+        system: true
+        shell: /usr/sbin/nologin
+        create_home: false
+      loop: "{{ packages }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Create Prometheus configuration directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - /etc/prometheus
+        - /etc/prometheus/rules
+
+    - name: Create Prometheus data directory
+      ansible.builtin.file:
+        path: /var/lib/prometheus
+        state: directory
+        owner: prometheus
+        group: prometheus
+        mode: "0750"
+
+    - name: Download releases and verify their checksums
+      ansible.builtin.get_url:
+        url: "{{ base }}/{{ item.name }}-{{ item.version }}.linux-{{ arch }}.tar.gz"
+        checksum: "sha256:{{ base }}/sha256sums.txt"
+        dest: "/opt/{{ item.name }}-{{ item.version }}.linux-{{ arch }}.tar.gz"
+        mode: "0644"
+      vars:
+        base: "https://github.com/prometheus/{{ item.name }}/releases/download/v{{ item.version }}"
+      loop: "{{ packages }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Extract releases
+      ansible.builtin.unarchive:
+        src: "/opt/{{ item.name }}-{{ item.version }}.linux-{{ arch }}.tar.gz"
+        dest: /opt
+        remote_src: true
+        creates: "/opt/{{ item.name }}-{{ item.version }}.linux-{{ arch }}/{{ item.name }}"
+      loop: "{{ packages }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Install binaries
+      ansible.builtin.copy:
+        src: "/opt/{{ item.0.name }}-{{ item.0.version }}.linux-{{ arch }}/{{ item.1 }}"
+        dest: "/usr/local/bin/{{ item.1 }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0755"
+      loop: "{{ packages | subelements('binaries') }}"
+      loop_control:
+        label: "{{ item.1 }}"
+      notify: Restart monitoring services
+
+    - name: Install alert rules
+      ansible.builtin.copy:
+        src: alerts.yml
+        dest: /etc/prometheus/rules/alerts.yml
+        mode: "0644"
+        validate: /usr/local/bin/promtool check rules %s
+      notify: Restart monitoring services
+
+    - name: Install Prometheus configuration
+      ansible.builtin.copy:
+        src: prometheus.yml
+        dest: /etc/prometheus/prometheus.yml
+        mode: "0644"
+        validate: /usr/local/bin/promtool check config %s
+      notify: Restart monitoring services
+
+    - name: Install systemd units
+      ansible.builtin.copy:
+        src: "{{ item.name }}.service"
+        dest: "/etc/systemd/system/{{ item.name }}.service"
+        mode: "0644"
+      loop: "{{ packages }}"
+      loop_control:
+        label: "{{ item.name }}"
+      notify: Restart monitoring services
+
+    - name: Enable and start services
+      ansible.builtin.systemd_service:
+        name: "{{ item.name }}"
+        enabled: true
+        state: started
+        daemon_reload: true
+      loop: "{{ packages }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Apply pending restarts now
+      ansible.builtin.meta: flush_handlers
+
+    - name: Wait until both services answer
+      ansible.builtin.uri:
+        url: "{{ item }}"
+      register: probe
+      until: probe.status == 200
+      retries: 10
+      delay: 3
+      loop:
+        - http://127.0.0.1:9090/-/ready
+        - http://127.0.0.1:9100/metrics
+
+  handlers:
+    - name: Restart monitoring services
+      ansible.builtin.systemd_service:
+        name: "{{ item.name }}"
+        state: restarted
+        daemon_reload: true
+      loop: "{{ packages }}"
+      loop_control:
+        label: "{{ item.name }}"
