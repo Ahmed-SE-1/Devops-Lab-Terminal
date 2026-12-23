@@ -1,13 +1,21 @@
 'use strict';
 
 const express = require('express');
+const promClient = require('prom-client');
 const { calculateRemainingStock } = require('./stock');
 
 const app = express();
 app.use(express.json());
 
+promClient.collectDefaultMetrics();
+
 app.get('/health', (req, res) => {
   res.json({ status: 'UP', message: 'Inventory API is running' });
+});
+
+app.get('/metrics', async (req, res) => {
+  res.set('Content-Type', promClient.register.contentType);
+  res.send(await promClient.register.metrics());
 });
 
 app.post('/stock', (req, res) => {
